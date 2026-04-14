@@ -3,6 +3,7 @@
 ## Summary
 
 - [Overview](#overview)
+- [Enabling Exception Handling](#enabling-exception-handling)
 - [Default Behavior](#default-behavior)
 - [FenestraExceptionContext](#fenestraexceptioncontext)
 - [Custom Exception Handler](#custom-exception-handler)
@@ -11,13 +12,30 @@
 
 ## Overview
 
-Fenestra automatically catches unhandled exceptions from three sources: the WPF dispatcher, the `AppDomain`, and unobserved `Task` exceptions. All exceptions are routed through an `IExceptionHandler` implementation resolved from the DI container.
+Fenestra can catch unhandled exceptions from three sources: the WPF dispatcher, the `AppDomain`, and unobserved `Task` exceptions. When enabled, all exceptions are routed through an `IExceptionHandler` implementation resolved from the DI container.
 
-A default handler is registered via `TryAddSingleton`, which means registering your own `IExceptionHandler` before building the app replaces the default.
+Exception handling is **opt-in** — you must call `UseErrorHandler()` on the builder to enable it. If you do not enable it, Fenestra will not hook into any of the exception sources and the default .NET/WPF behavior applies.
+
+## Enabling Exception Handling
+
+Use one of the three `UseErrorHandler` overloads on `WpfFenestraBuilder`:
+
+```csharp
+// Built-in handler: logs + shows a MessageBox
+builder.UseErrorHandler();
+
+// Custom handler resolved from DI
+builder.UseErrorHandler<CustomExceptionHandler>();
+
+// Pre-constructed handler instance
+builder.UseErrorHandler(new CustomExceptionHandler());
+```
+
+All overloads register the handler via `TryAddSingleton`, so the first registration wins. Call `UseErrorHandler` before `Build()`.
 
 ## Default Behavior
 
-The built-in `DefaultExceptionHandler` logs the exception and shows a `MessageBox` to the user. Critical exceptions are logged at `Critical` level; non-critical ones at `Error` level. The handler always marks the exception as handled.
+The built-in `DefaultExceptionHandler` (used by the parameterless `UseErrorHandler()`) logs the exception and shows a `MessageBox` to the user. Critical exceptions are logged at `Critical` level; non-critical ones at `Error` level. The handler always marks the exception as handled.
 
 ```
 An unexpected error occurred. The application may need to restart.
@@ -39,7 +57,7 @@ Every exception is wrapped in a `FenestraExceptionContext` that provides metadat
 
 ## Custom Exception Handler
 
-Implement `IExceptionHandler` and register it in the DI container. Your registration takes precedence over the default handler.
+Implement `IExceptionHandler` and register it via `UseErrorHandler<T>()`. Because registration uses `TryAddSingleton`, the first call wins — so call `UseErrorHandler<T>()` before any code path that might register the built-in handler.
 
 ```csharp
 using Fenestra.Core;
@@ -55,8 +73,8 @@ public partial class App : FenestraApp
 {
     protected override void Configure(WpfFenestraBuilder builder)
     {
+        builder.UseErrorHandler<CustomExceptionHandler>();
         builder.RegisterWindows();
-        builder.Services.AddSingleton<IExceptionHandler, CustomExceptionHandler>();
     }
 
     protected override Window CreateMainWindow(IServiceProvider services)
@@ -140,8 +158,8 @@ public partial class App : FenestraApp
     protected override void Configure(WpfFenestraBuilder builder)
     {
         builder.UseAppName("RobustApp");
+        builder.UseErrorHandler<AppExceptionHandler>();
         builder.RegisterWindows();
-        builder.Services.AddSingleton<IExceptionHandler, AppExceptionHandler>();
     }
 
     protected override Window CreateMainWindow(IServiceProvider services)

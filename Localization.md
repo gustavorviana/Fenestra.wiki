@@ -241,7 +241,7 @@ See [samples/Fenestra.Sample.BuilderStyle](https://github.com/gustavorviana/Fene
 
 - **Running threads don't auto-update** — `CultureInfo.DefaultThreadCurrent*` only affects **new** threads created after the change. Threads already running at the time of `SetCulture` keep their cached culture until they next read `CurrentCulture`. For UI threads this is usually fine because WPF reads the culture on the next render pass.
 
-- **Event fires on caller thread** — if you call `SetCulture` from a non-UI thread and update UI in the handler, marshal manually via `Dispatcher.Invoke` or Fenestra's `IThreadContext.InvokeAsync`.
+- **Event fires on caller thread** — if you call `SetCulture` from a non-UI thread and update UI in the handler, marshal manually via `Dispatcher.Invoke` or Fenestra's `IThreadContext` (`Invoke` / `InvokeAsync` to await completion, `BeginInvoke` to queue fire-and-forget).
 
 - **Not a translation engine** — this service does not provide `.resx` helpers, fallback chains, or translation tables. It only manages *which* culture is active. Use .NET's `ResourceManager` for actual resource lookup.
 

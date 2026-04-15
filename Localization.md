@@ -31,16 +31,7 @@ builder.RegisterWindows();
 
 `Supported` and `Default` are both **required**. `Default` must be one of the entries in `Supported`. Culture names must be valid `CultureInfo` identifiers (e.g., `"en-US"`, `"pt-BR"`, `"en"` for neutral).
 
-**Must be resolved at startup** — the service applies the culture to the process in its constructor. If nobody resolves `ILocalizationService`, the culture never gets applied. Resolve it in `OnReady`:
-
-```csharp
-protected override void OnReady(IServiceProvider services, Window mainWindow)
-{
-    _ = services.GetRequiredService<ILocalizationService>();
-}
-```
-
-Or inject it into any long-lived service's constructor and DI will resolve it transitively.
+**No explicit resolve step is needed.** `LocalizationService` is a Fenestra framework module (`IFenestraModule`): the startup pipeline awaits its `InitAsync` automatically, before the splash screen or main window is shown. Calling `AddWindowsLocalization(...)` is all the wiring required — the persisted culture is applied to the process before any UI materializes.
 
 ## Initial culture resolution
 
@@ -146,23 +137,117 @@ The SDK auto-embeds `.resx` files from any folder and generates satellite assemb
 
 ### 2. Register the ResourceManagers at startup
 
+You have three options, in order of preference:
+
+#### 2a. Auto-discovery (recommended)
+
+Let Fenestra scan an assembly and register every embedded `.resources` bundle under
+its short name (the last segment of its base name). For the folder layout above this
+auto-registers `messages` and `errors` without any manual plumbing:
+
 ```csharp
-using System.Resources;
-using Fenestra.Windows.Localization;
+builder.Services.AddWindowsLocalization(opts =>
+{
+    opts.Supported = new[] { "en-US", "pt-BR", "es-ES" };
+    opts.Default = "en-US";
 
-// Typically in App.xaml.cs OnStartup, or in the ctor of your main window / a
-// long-lived service. Register each family with a short, stable name.
-TranslationSource.Instance.AddResourceManager(
-    "messages",
-    new ResourceManager("MyApp.Resources.Messages", typeof(App).Assembly));
+    // Scans typeof(MainWindow).Assembly for *.resources manifest entries.
+    opts.AutoDiscoverFrom(typeof(MainWindow).Assembly);
+});
+```
 
-TranslationSource.Instance.AddResourceManager(
-    "errors",
-    new ResourceManager("MyApp.Resources.Errors", typeof(App).Assembly));
+XAML bindings then reference the short names directly:
+
+```xml
+<TextBlock Text="{fenestra:Tr messages, Greeting}" />
+<TextBlock Text="{fenestra:Tr errors, NotFound}" />
+```
+
+**What auto-discovery skips automatically:**
+
+- `{AssemblyName}.g.resources` — the WPF compiled-XAML bundle. It contains BAML,
+  not `ResourceManager` strings; registering it would create a bogus `g` alias.
+- Anything that doesn't end with `.resources`.
+
+**Optional `prefix`** — prepend a constant to every discovered alias. Useful when
+you auto-discover from multiple assemblies that happen to share short names:
+
+```csharp
+opts.AutoDiscoverFrom(typeof(MainWindow).Assembly, prefix: "app");
+opts.AutoDiscoverFrom(typeof(SharedStrings).Assembly, prefix: "shared");
+// Aliases become "app.messages", "app.errors", "shared.messages", ...
+```
+
+**Optional `namespaceFilter`** — scope discovery to a sub-namespace so you don't
+pick up unrelated `.resources` embedded by third-party packages or by older code:
+
+```csharp
+opts.AutoDiscoverFrom(
+    typeof(MainWindow).Assembly,
+    namespaceFilter: "MyApp.Resources");
+// Only bundles whose base name starts with "MyApp.Resources" are registered.
+```
+
+#### 2b. Explicit registration via `AddResource`
+
+When you need full control over the alias (for example to decouple XAML bindings
+from the physical folder layout, or to map two bundles to the same alias in
+different environments), enumerate them explicitly on the options object:
+
+```csharp
+builder.Services.AddWindowsLocalization(opts =>
+{
+    opts.Supported = new[] { "en-US", "pt-BR", "es-ES" };
+    opts.Default = "en-US";
+
+    opts.AddResource("messages", "MyApp.Resources.Messages", typeof(App).Assembly);
+    opts.AddResource("errors",   "MyApp.Resources.Errors",   typeof(App).Assembly);
+});
 ```
 
 The `baseName` follows the `.NET` convention `{RootNamespace}.{FolderPath}.{FileName}`
 (no extension). Case matters.
+
+#### 2c. Direct `TranslationSource.Instance` (advanced)
+
+Both registration paths above ultimately write into the process-wide
+`TranslationSource.Instance` singleton. If you need to add or replace bundles
+**after** the DI container is built (plugin scenarios, dynamic language packs),
+call the instance directly:
+
+```csharp
+using System.Resources;
+using Fenestra.Windows.Localization;
+
+TranslationSource.Instance.AddResourceManager(
+    "plugin-messages",
+    new ResourceManager("PluginA.Strings.Messages", typeof(PluginA.Entrypoint).Assembly));
+```
+
+### Handling duplicate aliases (`DuplicateBehavior`)
+
+When auto-discovery or explicit registration produces the same alias twice,
+the behavior is controlled by `opts.DuplicateBehavior`:
+
+| Value | Behavior |
+|---|---|
+| `Throw` *(default)* | Fails fast at startup with `InvalidOperationException`. Catches misconfiguration early. |
+| `Replace` | The last registration wins — the previously-registered bundle is silently overwritten. |
+| `UseFullName` | The first registration keeps the short alias (winner-takes-short); subsequent bundles are reachable via their **fully-qualified base name**, lowercased (e.g. `"myapp.resources.messages"`). |
+
+```csharp
+opts.DuplicateBehavior = DuplicateResourceBehavior.UseFullName;
+opts.AutoDiscoverFrom(typeof(MainWindow).Assembly);
+opts.AutoDiscoverFrom(typeof(SharedStrings).Assembly);
+// If both assemblies expose a "messages" bundle:
+//   - first assembly → alias "messages"
+//   - second assembly → alias "sharedstrings.resources.messages" (or whatever its full base name is)
+```
+
+> When `UseFullName` is active and an alias actually collides, the result is
+> asymmetric: the first registration wins the short alias and the second is only
+> reachable via its full name. If you need symmetric disambiguation, register
+> both bundles explicitly via `AddResource` with unique aliases instead.
 
 ### 3. Bridge `ILocalizationService` → `TranslationSource`
 

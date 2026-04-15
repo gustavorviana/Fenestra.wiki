@@ -5,6 +5,10 @@ Typed read/write access to Windows Registry keys under `HKEY_CURRENT_USER\SOFTWA
 ## Table of Contents
 
 - [Quick Start](#quick-start)
+- [Accessing Arbitrary Locations (IRegistryConfigFactory)](#accessing-arbitrary-locations-iregistryconfigfactory)
+  - [Opening by Hive + Path](#opening-by-hive--path)
+  - [Opening by Full Path String](#opening-by-full-path-string)
+  - [Read-Only Access and Registry Views](#read-only-access-and-registry-views)
 - [Supported Types](#supported-types)
 - [Reading Values](#reading-values)
   - [Get](#get)
@@ -70,6 +74,100 @@ public class MainWindow : Window
 ```
 
 This writes to `HKCU\SOFTWARE\{AppName}\LaunchCount` and `HKCU\SOFTWARE\{AppName}\LastOpened`.
+
+## Accessing Arbitrary Locations (IRegistryConfigFactory)
+
+The auto-registered `IRegistryConfig` is scoped to `HKCU\SOFTWARE\{AppName}`. When you need to read from or write to *any* other registry location -- a different hive (`HKLM`, `HKCR`, `HKU`, `HKCC`), a Windows system key, or a third-party vendor key -- inject `IRegistryConfigFactory` instead.
+
+The factory is registered automatically alongside `IRegistryConfig`. Every instance it returns is a full `IRegistryConfig`, so all the APIs documented below (`Get`, `Set`, sections, attributes, etc.) work identically.
+
+> **Remember to dispose.** Unlike the auto-registered `IRegistryConfig`, instances created by the factory own their underlying `RegistryKey` handle. Wrap them in a `using` block or call `Dispose()` explicitly.
+
+### Opening by Hive + Path
+
+```csharp
+using Fenestra.Windows;
+using Fenestra.Windows.Services;
+using Microsoft.Win32;
+
+public class ProductLister
+{
+    private readonly IRegistryConfigFactory _factory;
+
+    public ProductLister(IRegistryConfigFactory factory)
+    {
+        _factory = factory;
+    }
+
+    public IEnumerable<string> GetInstalledProducts()
+    {
+        using var uninstall = _factory.Open(
+            RegistryHive.LocalMachine,
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            writable: false);
+
+        if (uninstall is null) yield break;
+
+        foreach (var productKey in uninstall.GetSections())
+        {
+            using var product = uninstall.GetSection(productKey);
+            var name = product?.GetString("DisplayName");
+            if (!string.IsNullOrEmpty(name))
+                yield return name!;
+        }
+    }
+}
+```
+
+Use `OpenOrCreate` when you want the key to be created if it does not exist yet:
+
+```csharp
+using var vendorKey = _factory.OpenOrCreate(
+    RegistryHive.CurrentUser,
+    @"SOFTWARE\Contoso\SharedSettings");
+
+vendorKey.Set("LastSync", DateTime.UtcNow);
+```
+
+### Opening by Full Path String
+
+For convenience, both `Open` and `OpenOrCreate` accept a single string that starts with a hive prefix. Short names (`HKCU`, `HKLM`, `HKCR`, `HKU`, `HKCC`) and long names (`HKEY_CURRENT_USER`, etc.) are both supported, as are forward or backward slashes.
+
+```csharp
+// HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion
+using var winNt = _factory.Open(
+    @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+    writable: false);
+
+var productName = winNt?.GetString("ProductName");
+var buildLab    = winNt?.GetString("BuildLab");
+
+// Long form works too
+using var hklmRoot = _factory.Open("HKEY_LOCAL_MACHINE", writable: false);
+string[] topLevelKeys = hklmRoot?.GetSections() ?? Array.Empty<string>();
+```
+
+Passing just a hive prefix (with no subkey) opens the hive root, which is useful when enumerating top-level keys.
+
+### Read-Only Access and Registry Views
+
+`Open` takes a `writable` parameter (default `true`). Pass `false` when reading keys the current user is not allowed to modify (most of `HKLM`, for example) to avoid `SecurityException`.
+
+For interop scenarios where you need to bypass WOW64 redirection -- for instance, a 32-bit process reading a key written by a 64-bit installer -- pass an explicit `RegistryView`:
+
+```csharp
+using var key64 = _factory.Open(
+    RegistryHive.LocalMachine,
+    @"SOFTWARE\Contoso\Agent",
+    writable: false,
+    view: RegistryView.Registry64);
+
+using var key32 = _factory.Open(
+    RegistryHive.LocalMachine,
+    @"SOFTWARE\Contoso\Agent",
+    writable: false,
+    view: RegistryView.Registry32);
+```
 
 ## Supported Types
 
@@ -552,3 +650,16 @@ public class MainWindow : Window
 | `Dispose()` | Releases the underlying registry key handle. |
 
 > **Note:** `IRegistryConfig` is automatically registered in the DI container at `HKCU\SOFTWARE\{AppName}`. The `{AppName}` is resolved from the assembly's `Product` attribute or the `UseAppName()` / `UseAppInfo()` builder configuration.
+
+### IRegistryConfigFactory
+
+| Method | Description |
+|---|---|
+| `OpenOrCreate(RegistryHive hive, string keyPath, RegistryView view?)` | Opens or creates a key under the given hive. Always writable. |
+| `Open(RegistryHive hive, string keyPath, bool writable?, RegistryView view?)` | Opens an existing key under the given hive. Returns `null` if it does not exist. |
+| `OpenOrCreate(string fullPath, RegistryView view?)` | Opens or creates a key from a full path like `HKCU\SOFTWARE\MyApp`. |
+| `Open(string fullPath, bool writable?, RegistryView view?)` | Opens an existing key from a full path. Returns `null` if it does not exist. |
+
+Accepted hive prefixes for the full-path overloads: `HKCU` / `HKEY_CURRENT_USER`, `HKLM` / `HKEY_LOCAL_MACHINE`, `HKCR` / `HKEY_CLASSES_ROOT`, `HKU` / `HKEY_USERS`, `HKCC` / `HKEY_CURRENT_CONFIG`. Forward slashes are normalized to backslashes, and leading separators are ignored. Passing just a hive prefix (no subkey) opens the hive root.
+
+> **Note:** `IRegistryConfigFactory` is registered as a singleton in the DI container by `WindowsFenestraBuilder`. Every `IRegistryConfig` instance returned by the factory owns its underlying registry handle -- dispose it when you are done.

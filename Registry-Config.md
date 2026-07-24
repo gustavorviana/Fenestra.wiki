@@ -21,7 +21,8 @@ Typed read/write access to Windows Registry keys under `HKEY_CURRENT_USER\SOFTWA
 - [Writing Values](#writing-values)
 - [Sections](#sections)
   - [SetSection and GetSection (Typed)](#setsection-and-getsection-typed)
-  - [RegistrySection Attribute](#registrysection-attribute)
+  - [Nested Sections (Automatic)](#nested-sections-automatic)
+  - [RegistrySection Attribute (Explicit Override)](#registrysection-attribute-explicit-override)
   - [GetSection (Child IRegistryConfig)](#getsection-child-iregistryconfig)
 - [Utility Methods](#utility-methods)
 - [Full Example](#full-example)
@@ -489,9 +490,22 @@ else
 }
 ```
 
-### RegistrySection Attribute
+### Nested Sections (Automatic)
 
-Mark a class with `[RegistrySection]` to have it stored as a nested subkey when used as a property inside another section object. This enables hierarchical configuration.
+Nested objects are stored as subkeys **automatically** -- no attribute required. When a property's type is a complex class or struct (anything the value pipeline cannot store as a single registry value), the framework recurses into it and maps it to a subkey. This enables hierarchical configuration out of the box.
+
+A type is treated as a **single value** (not a section) when it is:
+
+- a primitive, `enum`, `string`, `byte[]`, or `decimal`;
+- `Guid`, `DateTime`, `DateTimeOffset`, `TimeSpan`, `Version`, or `Uri`;
+- handled by a registered custom converter (see [Custom Value Converters](#custom-value-converters)); or
+- convertible to/from `string` via a `TypeConverter`.
+
+Everything else -- a plain class or struct with a public parameterless constructor -- becomes a nested section.
+
+### RegistrySection Attribute (Explicit Override)
+
+`[RegistrySection]` is now **optional**. Use it only to force a type to be treated as a section when it would otherwise be stored as a value -- for example a struct that also exposes a string `TypeConverter`. It never hurts to keep it on existing section types as documentation of intent.
 
 ```csharp
 using Fenestra.Wpf;
@@ -588,7 +602,7 @@ public class MainWindow : Window
 }
 ```
 
-Without the `[RegistrySection]` attribute, the property is treated as a single value and the framework attempts to convert it, which will fail for complex types.
+In the example above `ProxySettings` and `CacheSettings` would be detected as sections even without `[RegistrySection]`, since they are complex classes the value pipeline cannot serialize. The attribute is kept here only to document intent. A complex type that is *neither* a storable value *nor* has a parameterless constructor falls through to the value pipeline and throws `NotSupportedException` on conversion -- add a custom converter or a parameterless constructor.
 
 ### GetSection (Child IRegistryConfig)
 
@@ -834,9 +848,9 @@ Sections come in two flavors with **different ownership**:
 | `TryGet<T>(string name, out T? value)` | Safe read. Returns `false` if not found or conversion fails. |
 | `GetString(string name, string? defaultValue?)` | Returns string value or default. |
 | `GetValue(string name, object? defaultValue?)` | Returns raw registry value or default. |
-| `GetSection<T>(string sectionName)` | Reads all properties of `T` from a subkey. `[RegistrySection]` properties read recursively. |
+| `GetSection<T>(string sectionName)` | Reads all properties of `T` from a subkey. Complex-typed properties are read recursively as nested sections (automatic; `[RegistrySection]` optional). |
 | `TryGetSection<T>(string sectionName, out T? value)` | Safe section read. Returns `false` if subkey does not exist. |
-| `SetSection(string sectionName, object section)` | Writes all readable properties into a subkey. `[RegistrySection]` properties written recursively. |
+| `SetSection(string sectionName, object section)` | Writes all readable properties into a subkey. Complex-typed properties are written recursively as nested sections (automatic; `[RegistrySection]` optional). |
 | `GetSection(string sectionName, bool createIfNotExists?)` | Returns a child `IRegistryConfig` wrapping the subkey, or `null`. |
 | `Exists(string name)` | Returns `true` if the value exists. |
 | `GetValueNames()` | Returns all value names in the current key. |

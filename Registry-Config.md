@@ -11,6 +11,7 @@ Typed read/write access to Windows Registry keys under `HKEY_CURRENT_USER\SOFTWA
   - [Read-Only Access and Registry Views](#read-only-access-and-registry-views)
 - [Supported Types](#supported-types)
 - [How Values Are Serialized](#how-values-are-serialized)
+  - [Enum Serialization](#enum-serialization)
   - [Native .NET Type Converters (TypeConverter)](#native-net-type-converters-typeconverter)
   - [Custom Converters (IRegistryValueConverter)](#custom-converters-iregistryvalueconverter)
 - [Reading Values](#reading-values)
@@ -190,7 +191,7 @@ All types below are transparently converted to and from registry values.
 | `ulong` | `QWORD` | Unsigned, stored as unchecked long |
 | `string` | `String` | Direct string value |
 | `byte[]` | `Binary` | Raw binary data |
-| `Enum` | `DWORD` | Underlying int value |
+| `Enum` | `DWORD` or `String` | Underlying int value (default) or member name -- see [Enum Serialization](#enum-serialization) |
 | `Guid` | `String` | Format `"D"` (e.g., `"a1b2c3d4-..."`) |
 | `DateTime` | `String` | ISO 8601 round-trip (`"O"` format) |
 | `DateTimeOffset` | `String` | ISO 8601 round-trip (`"O"` format) |
@@ -214,6 +215,40 @@ Conversion is attempted in this order, and the **first** stage that can handle t
 If none of the three can handle the type, `Set`/`Get` throws `NotSupportedException`.
 
 The values stored by stages 2 and 3 always use the **invariant culture** so the data round-trips regardless of the machine's regional settings.
+
+### Enum Serialization
+
+By default an `Enum` is stored as its underlying **numeric** value in a `DWORD`. You can switch to storing the **member name** as a `REG_SZ` string -- handy when you want the registry to be human-readable, or when the enum's numeric values may be reordered across versions.
+
+Set `EnumStorage` on the options via the `ConfigureRegistry` hook:
+
+```csharp
+protected override void Configure(WpfFenestraBuilder builder)
+{
+    builder.RegisterWindows();
+    builder.ConfigureRegistry(o => o.EnumStorage = EnumStorageMode.Name);
+}
+```
+
+`EnumStorageMode` has three values:
+
+| Mode | Write | Read |
+|---|---|---|
+| `Numeric` (default) | Underlying int → `DWORD` | Numeric value |
+| `Name` | Member name → `REG_SZ` | Name match is **case-sensitive** |
+| `NameIgnoreCase` | Member name → `REG_SZ` (identical to `Name`) | Name match is **case-insensitive** |
+
+`Name` and `NameIgnoreCase` write **exactly the same** value -- the member name with its original casing (e.g. `"Dark"`). The two modes differ **only on read**: `NameIgnoreCase` tolerates a stored name whose casing does not match the member (e.g. `"dark"`), while `Name` requires an exact match.
+
+```csharp
+public enum AppTheme { Light, Dark, System }
+
+// EnumStorageMode.Name
+_config.Set("Theme", AppTheme.Dark);  // stored as REG_SZ "Dark"
+var theme = _config.Get<AppTheme>("Theme");  // AppTheme.Dark
+```
+
+**Reads accept either representation regardless of the mode.** A value written as a name still reads back when the config is in `Numeric` mode, and a value written as a number still reads back in `Name` mode -- so existing numeric data keeps working after you switch to name storage. The mode only controls how new values are *written* and whether name parsing ignores case.
 
 ### Native .NET Type Converters (TypeConverter)
 

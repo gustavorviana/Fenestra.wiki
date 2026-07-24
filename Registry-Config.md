@@ -10,6 +10,9 @@ Typed read/write access to Windows Registry keys under `HKEY_CURRENT_USER\SOFTWA
   - [Opening by Full Path String](#opening-by-full-path-string)
   - [Read-Only Access and Registry Views](#read-only-access-and-registry-views)
 - [Supported Types](#supported-types)
+- [How Values Are Serialized](#how-values-are-serialized)
+  - [Native .NET Type Converters (TypeConverter)](#native-net-type-converters-typeconverter)
+  - [Custom Converters (IRegistryValueConverter)](#custom-converters-iregistryvalueconverter)
 - [Reading Values](#reading-values)
   - [Get](#get)
   - [TryGet](#tryget)
@@ -21,6 +24,7 @@ Typed read/write access to Windows Registry keys under `HKEY_CURRENT_USER\SOFTWA
   - [GetSection (Child IRegistryConfig)](#getsection-child-iregistryconfig)
 - [Utility Methods](#utility-methods)
 - [Full Example](#full-example)
+- [Lifecycle & Handle Ownership](#lifecycle--handle-ownership)
 - [API Reference](#api-reference)
 
 ## Quick Start
@@ -196,6 +200,114 @@ All types below are transparently converted to and from registry values.
 | `decimal` | `String` | Invariant culture string |
 | `Version` | `String` | e.g., `"1.2.3.4"` |
 | `Uri` | `String` | Absolute URI string |
+
+## How Values Are Serialized
+
+The registry itself only stores a handful of native value kinds -- `DWORD`, `QWORD`, `String`, `Binary`, and so on. It has no concept of a .NET object. So every value you pass to `Set` (or that lives on a section property) is run through a conversion pipeline before it touches the registry, and the reverse pipeline runs when you read it back.
+
+Conversion is attempted in this order, and the **first** stage that can handle the type wins:
+
+1. **Custom converters** (`IRegistryValueConverter`) -- consulted first, so they can override *anything*, including a built-in type.
+2. **Built-in types** -- everything in the [Supported Types](#supported-types) table, mapped to a fixed `RegistryValueKind`.
+3. **Native .NET `TypeConverter`** -- the standard C# `System.ComponentModel` fallback for any remaining type.
+
+If none of the three can handle the type, `Set`/`Get` throws `NotSupportedException`.
+
+The values stored by stages 2 and 3 always use the **invariant culture** so the data round-trips regardless of the machine's regional settings.
+
+### Native .NET Type Converters (TypeConverter)
+
+A type that is **not** in the built-in table is still supported automatically -- with no extra registration -- as long as it has a `System.ComponentModel.TypeConverter` that can convert to and from `string`. This is the native C# mechanism (the `[TypeConverter(typeof(...))]` attribute) used throughout the .NET ecosystem.
+
+When Fenestra reaches this stage it calls `TypeDescriptor.GetConverter(type)` and:
+
+- **Writing:** stores `converter.ConvertToInvariantString(value)` as a `REG_SZ`.
+- **Reading:** rebuilds the value with `converter.ConvertFromInvariantString(str)`.
+
+```csharp
+using System.ComponentModel;
+
+[TypeConverter(typeof(PointConverter))] // native C# attribute
+public readonly struct Point
+{
+    public int X { get; }
+    public int Y { get; }
+    public Point(int x, int y) { X = x; Y = y; }
+}
+
+public sealed class PointConverter : TypeConverter
+{
+    public override bool CanConvertFrom(ITypeDescriptorContext? c, Type t) => t == typeof(string);
+    public override bool CanConvertTo(ITypeDescriptorContext? c, Type t)   => t == typeof(string);
+
+    public override object? ConvertFrom(ITypeDescriptorContext? c, CultureInfo? ci, object value)
+    {
+        var parts = ((string)value).Split(',');
+        return new Point(int.Parse(parts[0]), int.Parse(parts[1]));
+    }
+
+    public override object? ConvertTo(ITypeDescriptorContext? c, CultureInfo? ci, object? value, Type t)
+    {
+        var p = (Point)value!;
+        return $"{p.X},{p.Y}";
+    }
+}
+```
+
+```csharp
+_config.Set("Origin", new Point(3, 4)); // stored as REG_SZ "3,4"
+var origin = _config.Get<Point>("Origin");
+```
+
+The converter must support `string` in **both** directions. If it can only convert one way, that direction falls through to `NotSupportedException`.
+
+### Custom Converters (IRegistryValueConverter)
+
+When you need full control -- a compact on-disk format, a type whose `TypeConverter` you cannot modify, or overriding how a *built-in* type is stored -- register an `IRegistryValueConverter`. These run **before** the built-in table and the `TypeConverter` fallback, in both directions.
+
+```csharp
+public interface IRegistryValueConverter
+{
+    bool CanConvert(Type type);   // does this converter handle the type?
+    object ToRegistry(object value); // CLR -> registry-storable value
+    object ToClr(object raw);        // registry value -> CLR
+}
+```
+
+- **`CanConvert(Type)`** -- the converter owns its compatibility rule. Return `true` for the types it handles: an exact match, `typeof(Base).IsAssignableFrom(type)` to also cover subclasses and interface implementations, an open generic, an attribute check -- whatever you need.
+- **`ToRegistry(value)`** -- return any value the built-in pipeline already understands (`string`, `int`, `byte[]`, …). You do **not** pick the `RegistryValueKind`; it is inferred from what you return (`string` → `REG_SZ`, `int` → `DWORD`, `byte[]` → `REG_BINARY`, …).
+- **`ToClr(raw)`** -- rebuild your type from the raw registry value.
+
+Register converters with the `ConfigureRegistry` hook on the Windows builder:
+
+```csharp
+protected override void Configure(WpfFenestraBuilder builder)
+{
+    builder.RegisterWindows();
+    builder.ConfigureRegistry(o => o.Converters.Add(new DivisionInfoRegistryConverter()));
+}
+```
+
+A converter can also bridge an existing native `TypeConverter` -- handy when you want the compact string form but the type is used somewhere the automatic fallback does not fit:
+
+```csharp
+public sealed class DivisionInfoRegistryConverter : IRegistryValueConverter
+{
+    private static readonly DivisionInfoConverter _c = new();
+
+    public bool CanConvert(Type type) => type == typeof(DivisionInfo);
+    public object ToRegistry(object value) => _c.ConvertToProvider(value); // -> "num;op"
+    public object ToClr(object raw)        => _c.ConvertFromProvider(raw);  // -> DivisionInfo
+}
+```
+
+**Rules and behavior:**
+
+- Converters take precedence over both the built-in types and the `TypeConverter` fallback.
+- When several converters match a type, the **first one registered** wins.
+- Resolution is cached per type, so the match runs at most once per type.
+- Converters apply everywhere values are converted: `Set`/`Get`, typed sections (`SetSection`/`GetSection<T>`), and child `IRegistryConfig` sections -- the registered set propagates down the whole section tree.
+- **Loop guard:** if `ToRegistry` returns a value of the *same* type it received, an `InvalidOperationException` is thrown, since no registry kind can be inferred from it.
 
 ## Reading Values
 
@@ -627,6 +739,54 @@ public class MainWindow : Window
     }
 }
 ```
+
+## Lifecycle & Handle Ownership
+
+Under the hood every `IRegistryConfig` holds a live `RegistryKey` OS handle. Knowing when that handle is opened, who owns it, and when it is released avoids leaks and "key is closed" errors.
+
+### 1. Registration (application startup)
+
+`WindowsFenestraBuilder` wires the registry services into DI:
+
+- **`IRegistryConfig`** is registered as a singleton through a **factory delegate** -- it is *lazy*. Nothing opens the registry at registration time.
+- **`IRegistryConfigFactory`** is registered as a singleton instance. Its constructor only stores the converter options; it performs **no registry I/O**.
+- **AppGuid persistence** runs only when no `GuidAttribute` supplied a stable app guid. In that single case it creates a short-lived `RegistryConfigService`, reads or writes the `AppGuid` value, and disposes it immediately. This is the *only* eager registry access during startup, and it exists because the toast activation CLSID must stay stable across launches.
+
+An app that never resolves `IRegistryConfig` and ships a `GuidAttribute` performs **zero** registry I/O at boot.
+
+### 2. First resolve (lazy open)
+
+The first time something resolves `IRegistryConfig` -- your own injection, or the default `RegistryWindowPositionStorage` -- the factory delegate runs **once** (singleton) and constructs the service:
+
+- `Platform.EnsureWindows()` guards the platform.
+- `Registry.CurrentUser.CreateSubKey(@"SOFTWARE\{AppName}", writable: true)` opens or creates the key and the service keeps the handle for its lifetime.
+- The converter registry is built from the configured options.
+
+### 3. Operations
+
+`Set`, `Get`, `Exists`, `GetValueNames`, and friends all act on the already-open handle -- each call goes straight to the OS (there is no in-memory value cache). Every operation is guarded by a disposed check, so calling into a disposed `IRegistryConfig` throws `ObjectDisposedException`.
+
+### 4. Sections and child handles
+
+Sections come in two flavors with **different ownership**:
+
+- **`GetSection<T>` / `SetSection` / `TryGetSection`** open the subkey inside an internal `using` block -- the handle is opened and closed *within the call*. Nothing to dispose.
+- **`GetSection(string, createIfNotExists)`** returns a **child `IRegistryConfig`** wrapping the subkey. It shares the parent's options and converter registry (so the resolution cache is shared down the tree), and it **owns its subkey handle** -- the caller must dispose it.
+
+### 5. Disposal and persistence
+
+| Instance | Owns handle? | Who disposes |
+|---|---|---|
+| Root `IRegistryConfig` (DI singleton) | Yes | The DI container at app shutdown |
+| `IRegistryConfigFactory` results (`Open` / `OpenOrCreate`) | Yes | **You** -- wrap in `using` |
+| `GetSection(name, …)` child | Yes | **You** -- wrap in `using` |
+| `GetSection<T>` / `SetSection` internals | No (self-closed) | n/a |
+
+`Dispose()` releases only the **in-memory handle**. The key and its values remain on disk and **persist across runs** -- that is the whole point of registry storage, and why the persisted `AppGuid` gives the app a stable identity.
+
+### Thread safety
+
+`RegistryKey` is not thread-safe and the service adds no locking. Sharing a single `IRegistryConfig` across threads that write concurrently requires external synchronization.
 
 ## API Reference
 
